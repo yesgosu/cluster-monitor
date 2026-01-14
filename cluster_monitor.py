@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 import json
 import sys
+import os
 
 class ClusterMonitor:
     def __init__(self, camera_index=0, tolerance=3.0):
@@ -19,6 +20,11 @@ class ClusterMonitor:
             camera_index: 로지텍 웹캠 인덱스 (보통 0)
             tolerance: 타이밍 허용 오차 (초) - 기본 3초
         """
+        # 세션 폴더 생성
+        self.session_folder = f"cluster_monitor_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        os.makedirs(self.session_folder, exist_ok=True)
+        print(f"📁 세션 폴더 생성: {self.session_folder}\n")
+        
         # 카메라 연결 시도 (DSHOW 실패 시 기본 백엔드로 fallback)
         self.cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
         
@@ -47,15 +53,20 @@ class ClusterMonitor:
         self.brightness_buffer = []
         self.buffer_size = 10  # 최근 10프레임 평균
         
-        # 로그 저장
-        self.log_file = f"cluster_test_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        # 로그 관리 - 파일 분할
+        self.log_sequence = 1
         self.logs = []
+        self.max_logs_per_file = 1000  # 1000개마다 새 파일
+        self.current_log_file = os.path.join(self.session_folder, f"log_{self.log_sequence:03d}.json")
         
-        # 녹화 기능
+        # 녹화 관리 - 파일 분할
         self.video_writer = None
         self.recording = False
-        self.video_file = f"cluster_recording_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-        self.recording_start_time = None  # 녹화 시작 시간
+        self.video_sequence = 0
+        self.current_video_file = None
+        self.recording_start_time = None
+        self.video_split_start_time = None
+        self.max_video_duration = 3600  # 1시간 (초)
         
         # 화면 밝기 임계값 (실제 환경에 맞게 자동 조정)
         self.brightness_threshold = None
@@ -239,6 +250,17 @@ class ClusterMonitor:
         
         self.logs.append(log_entry)
         
+        # 1000개마다 파일 저장 후 새 파일 시작
+        if len(self.logs) >= self.max_logs_per_file:
+            self.save_logs()
+            self.log_sequence += 1
+            self.logs = []  # 로그 초기화
+            self.current_log_file = os.path.join(self.session_folder, f"log_{self.log_sequence:03d}.json")
+            print(f"\n📝 새 로그 파일: log_{self.log_sequence:03d}.json")
+        else:
+            # 실시간 저장
+            self.save_logs()
+        
         # 콘솔 출력
         if event_type == "FAIL":
             print(f"❌ [{log_entry['timestamp']}] {message}")
@@ -246,68 +268,108 @@ class ClusterMonitor:
             print(f"ℹ️  [{log_entry['timestamp']}] {message}")
         else:
             print(f"ℹ️  [{log_entry['timestamp']}] {message}")
-        
-        # 실시간 파일 저장
-        self.save_logs()
     
     def save_logs(self):
         """로그 파일 저장"""
-        with open(self.log_file, 'w', encoding='utf-8') as f:
+        with open(self.current_log_file, 'w', encoding='utf-8') as f:
             json.dump(self.logs, f, ensure_ascii=False, indent=2)
     
     def start_recording(self, frame_width, frame_height):
-        """녹화 시작"""
+        """녹화 시작 - 첫 번째 파일 생성"""
         if not self.recording:
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            # 실제 웹캠 FPS 가져오기
-            actual_fps = self.cap.get(cv2.CAP_PROP_FPS)
-            if actual_fps <= 0 or actual_fps > 60:
-                actual_fps = 30.0  # 기본값
-            
-            self.video_writer = cv2.VideoWriter(
-                self.video_file, 
-                fourcc, 
-                actual_fps,  # 실제 FPS 사용
-                (frame_width, frame_height)
-            )
             self.recording = True
-            self.recording_start_time = time.time()  # 녹화 시작 시간 기록
-            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            print(f"\n🔴 녹화 시작: {self.video_file} (시작 시간: {timestamp}, FPS: {actual_fps})")
-            self.log_event("INFO", f"녹화 시작 - {timestamp}", {"video_file": self.video_file, "fps": actual_fps})
+            self.recording_start_time = time.time()
+            self.start_new_video_file(frame_width, frame_height)
+    
+    def start_new_video_file(self, frame_width, frame_height):
+        """새 녹화 파일 시작"""
+        # 기존 파일 닫기
+        if self.video_writer:
+            self.video_writer.release()
+        
+        self.video_sequence += 1
+        self.current_video_file = os.path.join(self.session_folder, f"video_{self.video_sequence:03d}.mp4")
+        
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        actual_fps = self.cap.get(cv2.CAP_PROP_FPS)
+        if actual_fps <= 0 or actual_fps > 60:
+            actual_fps = 30.0
+        
+        self.video_writer = cv2.VideoWriter(
+            self.current_video_file,
+            fourcc,
+            actual_fps,
+            (frame_width, frame_height)
+        )
+        
+        self.video_split_start_time = time.time()
+        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        print(f"\n🔴 녹화 시작: video_{self.video_sequence:03d}.mp4 (시작: {timestamp}, FPS: {actual_fps})")
+        self.log_event("INFO", f"녹화 시작 - video_{self.video_sequence:03d}.mp4", {"fps": actual_fps})
     
     def stop_recording(self):
         """녹화 중지"""
         if self.recording and self.video_writer:
             self.video_writer.release()
             self.recording = False
-            print(f"\n⏹️  녹화 중지: {self.video_file}")
-            self.log_event("INFO", f"녹화 중지: {self.video_file}")
+            self.video_writer = None
+            print(f"\n⏹️  녹화 중지: video_{self.video_sequence:03d}.mp4")
+            self.log_event("INFO", f"녹화 중지: video_{self.video_sequence:03d}.mp4")
     
     def write_frame(self, frame):
-        """프레임 녹화"""
+        """프레임 녹화 - 1시간마다 자동 분할"""
         if self.recording and self.video_writer:
+            # 1시간 경과 체크
+            if time.time() - self.video_split_start_time >= self.max_video_duration:
+                frame_height, frame_width = frame.shape[:2]
+                print(f"\n⏱️  1시간 경과 - 새 녹화 파일 생성")
+                self.start_new_video_file(frame_width, frame_height)
+            
             self.video_writer.write(frame)
+    
+    def format_time(self, seconds):
+        """초를 시:분:초 또는 분:초 형식으로 변환"""
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        
+        if hours > 0:
+            return f"{hours}시간 {minutes}분 {secs}초"
+        else:
+            return f"{minutes}분 {secs}초"
     
     def log_cycle(self, state, duration):
         """사이클 정보 로그 기록 (검증 없이 기록만) + 녹화 타임스탬프"""
         # 녹화 시작 이후 경과 시간 계산
         recording_elapsed = None
         recording_time_str = ""
+        current_video_name = None
+        video_timestamp_str = ""
+        
         if self.recording_start_time:
             recording_elapsed = time.time() - self.recording_start_time
-            # 분:초 형식으로 변환
-            minutes = int(recording_elapsed // 60)
-            seconds = int(recording_elapsed % 60)
-            recording_time_str = f"{minutes}분 {seconds}초"
+            recording_time_str = self.format_time(recording_elapsed)
+            
+            # 현재 녹화 파일 내에서의 위치
+            if self.video_split_start_time:
+                video_elapsed = time.time() - self.video_split_start_time
+                video_timestamp_str = self.format_time(video_elapsed)
+                current_video_name = f"video_{self.video_sequence:03d}.mp4"
         
-        # 상태 판정: ON/OFF 12~18초 정상, OFF 30초 이상 FAIL
+        # 상태 판정: OFF 30초 이상 FAIL
         status = "INFO"
         message = f"{state} 지속시간: {duration:.2f}초"
         
         if state == "OFF" and duration >= 30.0:
             status = "FAIL"
             message = f"FAIL: OFF(BLACK) 상태가 30초 이상 지속됨 ({duration:.2f}초)"
+            # FAIL일 때만 파일명과 위치 표시
+            if current_video_name:
+                message += f" [파일: {current_video_name}, 위치: {video_timestamp_str}]"
+        else:
+            # 정상 (PASS) - 녹화 시간만 표시
+            if recording_time_str:
+                message += f" [녹화 {recording_time_str}]"
         
         log_data = {
             "state": state,
@@ -317,7 +379,12 @@ class ClusterMonitor:
         if recording_elapsed is not None:
             log_data["recording_timestamp"] = round(recording_elapsed, 2)
             log_data["recording_time_formatted"] = recording_time_str
-            message += f" [녹화 {recording_time_str}]"
+        
+        # FAIL일 때만 비디오 파일 정보 추가
+        if status == "FAIL" and current_video_name:
+            log_data["video_file"] = current_video_name
+            log_data["video_timestamp"] = round(time.time() - self.video_split_start_time, 2) if self.video_split_start_time else 0
+            log_data["video_timestamp_formatted"] = video_timestamp_str
         
         self.log_event(status, message, log_data)
     
@@ -384,8 +451,7 @@ class ClusterMonitor:
                 
                 # 오버레이 정보
                 display = frame.copy()
-                cv2.rectangle(display, (self.roi_x1, self.roi_y1), 
-                            (self.roi_x2, self.roi_y2), (0, 255, 0), 2)
+                # ROI 박스는 표시하지 않음 (세팅 완료 후)
                 
                 color = (0, 255, 0) if self.current_state == "ON" else (0, 0, 255)
                 # 텍스트 색상: 검은색 (0, 0, 0)
@@ -434,38 +500,74 @@ class ClusterMonitor:
             self.cleanup()
     
     def cleanup(self):
-        """리소스 정리"""
+        """리소스 정리 및 최종 요약"""
         # 녹화 중이면 중지
         if self.recording:
             self.stop_recording()
         
+        # 마지막 로그 저장
+        if self.logs:
+            self.save_logs()
+        
         self.cap.release()
         cv2.destroyAllWindows()
-        print(f"\n로그 파일 저장됨: {self.log_file}")
-        if self.recording or self.video_writer:
-            print(f"녹화 파일 저장됨: {self.video_file}")
-        print(f"총 사이클: {self.cycle_count}")
         
-        # 통계 출력
-        cycle_logs = [log for log in self.logs if "duration" in log.get("data", {})]
-        fail_logs = [log for log in self.logs if log["event_type"] == "FAIL"]
+        # 최종 요약 파일 생성
+        summary_file = os.path.join(self.session_folder, "summary.txt")
         
-        print(f"\n=== 사이클 요약 ===")
-        print(f"총 기록된 사이클: {len(cycle_logs)}")
-        print(f"FAIL 카운트: {len(fail_logs)}")
+        # 모든 로그 파일의 통계 집계
+        total_logs = []
+        for i in range(1, self.log_sequence + 1):
+            log_file = os.path.join(self.session_folder, f"log_{i:03d}.json")
+            if os.path.exists(log_file):
+                with open(log_file, 'r', encoding='utf-8') as f:
+                    total_logs.extend(json.load(f))
+        
+        cycle_logs = [log for log in total_logs if "duration" in log.get("data", {})]
+        fail_logs = [log for log in total_logs if log["event_type"] == "FAIL"]
+        pass_logs = [log for log in cycle_logs if log["event_type"] != "FAIL"]  # PASS = 사이클 로그 중 FAIL 아닌 것
+        
+        summary = f"""
+=== 클러스터 모니터링 최종 요약 ===
+세션 폴더: {self.session_folder}
+총 사이클: {self.cycle_count}
+총 이벤트: {len(cycle_logs)}개 (PASS + FAIL)
+PASS 카운트: {len(pass_logs)}개
+FAIL 카운트: {len(fail_logs)}개
+총 로그 파일: {self.log_sequence}개
+총 녹화 파일: {self.video_sequence}개
+
+📝 로그 파일:
+"""
+        for i in range(1, self.log_sequence + 1):
+            summary += f"  - log_{i:03d}.json\n"
+        
+        summary += f"\n🎥 녹화 파일:\n"
+        for i in range(1, self.video_sequence + 1):
+            summary += f"  - video_{i:03d}.mp4\n"
         
         if fail_logs:
-            print(f"\n❌ FAIL 상세:")
+            summary += f"\n❌ FAIL 상세:\n"
             for fail in fail_logs:
-                print(f"  - {fail['message']} (Cycle #{fail['cycle']})")
+                fail_msg = fail['message']
+                # 파일명과 위치 정보 추가
+                if 'data' in fail:
+                    data = fail['data']
+                    if 'video_file' in data and 'video_timestamp_formatted' in data:
+                        video_file = data['video_file']
+                        video_time = data['video_timestamp_formatted']
+                        # 메시지에 이미 포함되어 있으면 그대로, 없으면 추가
+                        if video_file not in fail_msg:
+                            fail_msg += f" [파일: {video_file}, 위치: {video_time}]"
+                summary += f"  - {fail_msg}\n"
         
-        if cycle_logs:
-            print(f"\n상세 기록:")
-            for log in cycle_logs[-10:]:  # 마지막 10개만 표시
-                state = log['data']['state']
-                duration = log['data']['duration']
-                rec_time_formatted = log['data'].get('recording_time_formatted', 'N/A')
-                print(f"  - {state}: {duration}초 [녹화 {rec_time_formatted}] (Cycle #{log['cycle']})")
+        # 파일 저장
+        with open(summary_file, 'w', encoding='utf-8') as f:
+            f.write(summary)
+        
+        # 콘솔 출력
+        print(summary)
+        print(f"\n📊 요약 저장됨: {summary_file}")
 
 if __name__ == "__main__":
     print("=" * 60)
